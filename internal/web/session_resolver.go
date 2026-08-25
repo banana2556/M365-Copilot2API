@@ -175,9 +175,28 @@ type ResolveResult struct {
 func clientIPFingerprint(r *http.Request) string {
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	ua := r.Header.Get("User-Agent")
-	data := host + "|" + ua
+	// Reverse proxies can make unrelated callers appear to share the same
+	// IP/UA. Scope identity to a one-way API-key fingerprint as well.
+	data := host + "|" + ua + "|" + requestTenantFingerprint(r)
 	h := sha256.Sum256([]byte(data))
 	return hex.EncodeToString(h[:16])
+}
+
+func requestTenantFingerprint(r *http.Request) string {
+	key := extractAPIKey(r)
+	if key == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(h[:16])
+}
+
+func scopedExplicitSessionID(r *http.Request, explicitID string) string {
+	tenant := requestTenantFingerprint(r)
+	if tenant == "" {
+		return explicitID
+	}
+	return tenant + ":" + explicitID
 }
 
 func contextFingerprint(messages []oaiMsg) string {
@@ -204,28 +223,29 @@ func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult 
 	sr.evictLocked()
 
 	explicitID := r.Header.Get("X-M365-Session-Id")
+	scopedExplicitID := scopedExplicitSessionID(r, explicitID)
 
 	// 瀹㈡埛绔樉寮忔寚瀹氱殑浼氳瘽 ID 鏄渶楂樹紭鍏堢殑缁帴璇箟锛氫笉鍙備笌浠讳綍韬唤鍒ゅ畾锛?
 	// 鐢辫皟鐢ㄦ柟涓诲姩鍐冲畾瑕佺户缁摢涓簯绔璇濄€?
 	if explicitID != "" {
-		if sessID, ok := sr.byExplicit[explicitID]; ok {
+		if sessID, ok := sr.byExplicit[scopedExplicitID]; ok {
 			if sess, ok := sr.sessions[sessID]; ok {
-			sess.LastUsedAt = time.Now().UTC()
-			sr.sessions[sessID] = sess
-			sr.persist.markDirty()
-			return ResolveResult{
-				SessionID:      sess.SessionID,
-				ConversationID: sess.ConversationID,
-				AccountID:      sess.AccountID,
-				MatchedBy:      "explicit",
-				IsNew:          false,
-				HistoryLen:     len(sess.ContextHistory),
-			}
+				sess.LastUsedAt = time.Now().UTC()
+				sr.sessions[sessID] = sess
+				sr.persist.markDirty()
+				return ResolveResult{
+					SessionID:      sess.SessionID,
+					ConversationID: sess.ConversationID,
+					AccountID:      sess.AccountID,
+					MatchedBy:      "explicit",
+					IsNew:          false,
+					HistoryLen:     len(sess.ContextHistory),
+				}
 			}
 		}
-		if sess, ok := sr.sessions[explicitID]; ok {
+		if sess, ok := sr.sessions[scopedExplicitID]; ok {
 			sess.LastUsedAt = time.Now().UTC()
-			sr.sessions[explicitID] = sess
+			sr.sessions[scopedExplicitID] = sess
 			sr.persist.markDirty()
 			return ResolveResult{
 				SessionID:      sess.SessionID,
@@ -332,9 +352,9 @@ func (sr *sessionResolver) matchContextLocked(ipFinger string, messages []oaiMsg
 		return "", 0
 	}
 	type match struct {
-		id      string
-		n       int
-		recent  time.Time
+		id     string
+		n      int
+		recent time.Time
 	}
 	best := match{}
 	for id, sess := range sr.sessions {
@@ -419,7 +439,7 @@ func (sr *sessionResolver) Bind(sessionID, conversationID, accountID string, bod
 	}
 	explicitID := r.Header.Get("X-M365-Session-Id")
 	if explicitID != "" && sessionID == "" {
-		sessionID = explicitID
+		sessionID = scopedExplicitSessionID(r, explicitID)
 	}
 	// 同一云端对话只保留一条记录：内容键命中后增量轮次更新已存在会话，
 	// 而不是每次 Bind 都新建一条，避免 sessions.json 膨胀。

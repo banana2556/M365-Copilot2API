@@ -15,13 +15,17 @@ func TestResolveContentKeyedSameIdentity(t *testing.T) {
 	sr := openSessionResolver()
 
 	// 首次请求绑定云端对话，同一 IP/UA 但不同 user 账户。
+	first := resolverTestRequest("203.0.113.10", "client-a", "alice")
+	first.Header.Set("Authorization", "Bearer tenant-key")
 	sr.Bind("", "conv-shared", "acc1",
 		&oaiReq{User: "alice", Messages: []oaiMsg{{Role: "user", Content: "hello"}, {Role: "assistant", Content: "你好"}}},
 		"",
-		resolverTestRequest("203.0.113.10", "client-a", "alice"))
+		first)
 
-	// 续接请求来自同一 IP/UA（换 user 仍可命中，说明不做 user 拦截）。
-	res := sr.Resolve(resolverTestRequest("203.0.113.10", "client-a", "bob"),
+	// 同一 API Key、IP/UA 下，即使 user 字段变化仍可续接同一客户端会话。
+	follow := resolverTestRequest("203.0.113.10", "client-a", "bob")
+	follow.Header.Set("Authorization", "Bearer tenant-key")
+	res := sr.Resolve(follow,
 		&oaiReq{
 			User: "bob",
 			Messages: []oaiMsg{
@@ -31,7 +35,7 @@ func TestResolveContentKeyedSameIdentity(t *testing.T) {
 			},
 		})
 	if res.IsNew {
-		t.Fatal("同 IP/UA 前缀相同却未复用会话，内容键失效")
+		t.Fatal("同 API Key/IP/UA 前缀相同却未复用会话，内容键失效")
 	}
 	if res.MatchedBy != "context_prefix_2" {
 		t.Fatalf("expected context_prefix_2, got %q", res.MatchedBy)
@@ -41,6 +45,46 @@ func TestResolveContentKeyedSameIdentity(t *testing.T) {
 	}
 	if res.HistoryLen != 2 {
 		t.Fatalf("expected HistoryLen=2 (增量起点), got %d", res.HistoryLen)
+	}
+}
+
+func TestResolveNeverReusesContextAcrossAPIKeys(t *testing.T) {
+	t.Setenv("M365_SESSION_CACHE", filepath.Join(t.TempDir(), "sessions.json"))
+	sr := openSessionResolver()
+
+	first := resolverTestRequest("203.0.113.10", "shared-client", "alice")
+	first.Header.Set("Authorization", "Bearer key-alice")
+	sr.Bind("", "conv-alice", "acc1",
+		&oaiReq{Messages: []oaiMsg{{Role: "user", Content: "hello"}, {Role: "assistant", Content: "private answer"}}},
+		"", first)
+
+	other := resolverTestRequest("203.0.113.10", "shared-client", "bob")
+	other.Header.Set("Authorization", "Bearer key-bob")
+	res := sr.Resolve(other, &oaiReq{Messages: []oaiMsg{
+		{Role: "user", Content: "hello"},
+		{Role: "assistant", Content: "private answer"},
+		{Role: "user", Content: "continue"},
+	}})
+	if !res.IsNew {
+		t.Fatalf("different API key reused another tenant conversation: matched=%s conv=%s", res.MatchedBy, res.ConversationID)
+	}
+}
+
+func TestResolveNeverReusesExplicitSessionAcrossAPIKeys(t *testing.T) {
+	t.Setenv("M365_SESSION_CACHE", filepath.Join(t.TempDir(), "sessions.json"))
+	sr := openSessionResolver()
+
+	first := resolverTestRequest("203.0.113.10", "client", "alice")
+	first.Header.Set("Authorization", "Bearer key-alice")
+	first.Header.Set("X-M365-Session-Id", "shared-session-name")
+	sr.Bind("", "conv-alice", "acc1", &oaiReq{Messages: []oaiMsg{{Role: "user", Content: "secret"}}}, "", first)
+
+	other := resolverTestRequest("203.0.113.10", "client", "bob")
+	other.Header.Set("Authorization", "Bearer key-bob")
+	other.Header.Set("X-M365-Session-Id", "shared-session-name")
+	res := sr.Resolve(other, &oaiReq{Messages: []oaiMsg{{Role: "user", Content: "continue"}}})
+	if !res.IsNew {
+		t.Fatalf("different API key reused explicit session: matched=%s conv=%s", res.MatchedBy, res.ConversationID)
 	}
 }
 
